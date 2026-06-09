@@ -236,6 +236,10 @@ export default {
       ${doShim}
       ${contShim}
       ${petriShim}
+      // Per-run props injected by lab Loader (see worker/Loader.ts:RunOptions).
+      // env.__PROPS carries the scope (e.g. allowedMethods) so a host-bound
+      // capa-style RPC stub can enforce the allow-list inside the isolate.
+      const props = (env && env.__PROPS) || {};
       const __result = await (async () => {
         ${body}
       })();

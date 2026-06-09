@@ -18,6 +18,29 @@ export class IsolateError extends Data.TaggedError("IsolateError")<{
 
 export type CustomBindingFactory = (caps: CapabilitySet | undefined, input: unknown | undefined) => Record<string, unknown> | undefined
 
+// --- Per-run resource limits (Worker Loader's only real enforcement primitive) ---
+
+export interface RunLimits {
+  /** Wall-clock CPU budget for the isolate, in ms. */
+  cpuMs?: number
+  /** Max number of subrequests the isolate may issue. */
+  subRequests?: number
+}
+
+/** Sane defaults for capa-scoped runs. Override per-call as needed. */
+export const DEFAULT_RUN_LIMITS: Required<RunLimits> = {
+  cpuMs: 30,
+  subRequests: 5,
+}
+
+/** Props passed to the dynamic Worker via getEntrypoint(name, { props }). */
+export interface RunProps {
+  /** Per-method allow-list, dotted path (e.g. "charges.create"). */
+  allowedMethods?: readonly string[]
+  /** Free-form extras for the guest; carried through unchanged. */
+  [k: string]: unknown
+}
+
 // --- Raw binding type (what Cloudflare gives you) ---
 
 export interface WorkerLoaderBinding {
@@ -29,15 +52,27 @@ export interface WorkerLoaderBinding {
       modules: Record<string, string>
       env?: Record<string, unknown>
       globalOutbound?: null | { fetch: (req: Request) => Promise<Response> }
+      limits?: RunLimits
     }>
   ): {
-    getEntrypoint(name?: string): {
+    getEntrypoint(
+      name?: string,
+      options?: { props?: unknown; limits?: RunLimits },
+    ): {
       fetch(req: Request | string): Promise<Response>
     }
   }
 }
 
 // --- Isolate Service ---
+
+/** Optional per-run knobs threaded through Isolate.run. */
+export interface RunOptions {
+  /** Props bag, surfaced to the guest as env.__PROPS. */
+  props?: RunProps
+  /** Override resource limits for this call. Merged over DEFAULT_RUN_LIMITS. */
+  limits?: RunLimits
+}
 
 export class Isolate extends Context.Service<
   Isolate,
@@ -46,13 +81,15 @@ export class Isolate extends Context.Service<
       body: string,
       capabilities?: CapabilitySet,
       input?: unknown,
-      templateId?: GuestTemplateId
+      templateId?: GuestTemplateId,
+      options?: RunOptions
     ) => Effect.Effect<unknown, IsolateError>
     readonly spawn: (
       body: string,
       capabilities?: CapabilitySet,
       depth?: number,
-      templateId?: GuestTemplateId
+      templateId?: GuestTemplateId,
+      options?: RunOptions
     ) => Effect.Effect<unknown, IsolateError>
   }
 >()("@lab/Isolate") {}
@@ -120,7 +157,8 @@ const execIsolate = (loader: WorkerLoaderBinding, kvNamespace: KVNamespace | und
     body: string,
     caps: CapabilitySet | undefined,
     input: unknown | undefined,
-    templateId: GuestTemplateId = GUEST_TEMPLATE_DEFAULT
+    templateId: GuestTemplateId = GUEST_TEMPLATE_DEFAULT,
+    options: RunOptions = {}
   ) {
     const hasKv = !!(caps?.kvRead && kvNamespace)
     const hasSpawn = !!(caps?.spawn && caps.spawn.depth > 0)
@@ -155,8 +193,29 @@ const execIsolate = (loader: WorkerLoaderBinding, kvNamespace: KVNamespace | und
     const useOutbound = isolateUsesSelfOutbound(caps)
     const globalOutbound = useOutbound && selfFetcher ? selfFetcher : null
 
-    // Get custom env bindings (e.g., PETRI RPC stub)
-    const customEnv = customBindings ? customBindings(caps, input) : undefined
+    // Get custom env bindings (e.g., PETRI RPC stub, capa-style RPC bindings).
+    const baseCustomEnv = customBindings ? customBindings(caps, input) : undefined
+
+    // Merge per-run props into env as __PROPS so the guest can read its scope
+    // (e.g. env.__PROPS.allowedMethods) directly. The WorkerLoader props option
+    // is preferred semantically (`getEntrypoint(name, { props })`), but the
+    // guest module here is a `fetch` handler — props from getEntrypoint only
+    // reach RPC stubs, not the fetch entrypoint's env. Threading via env is
+    // the pragmatic equivalent and is what the existing template can read.
+    // We *also* pass props to getEntrypoint so an upgrade to an RPC-style
+    // guest entrypoint (future work) gets them for free.
+    const props = options.props
+    const customEnv: Record<string, unknown> | undefined =
+      props || baseCustomEnv
+        ? { ...baseCustomEnv, __PROPS: props ?? {} }
+        : undefined
+
+    // Limits: defaults merged with per-call overrides. Worker Loader supports
+    // cpuMs + subRequests; that's all that's enforceable today.
+    const limits: RunLimits = {
+      cpuMs: options.limits?.cpuMs ?? DEFAULT_RUN_LIMITS.cpuMs,
+      subRequests: options.limits?.subRequests ?? DEFAULT_RUN_LIMITS.subRequests,
+    }
 
     const worker = loader.get(id, async () => ({
       compatibilityDate: "2025-06-01",
@@ -164,10 +223,11 @@ const execIsolate = (loader: WorkerLoaderBinding, kvNamespace: KVNamespace | und
       modules: { "main.js": wrapped },
       env: customEnv,
       globalOutbound,
+      limits,
     }))
 
     const res = yield* Effect.tryPromise({
-      try: () => worker.getEntrypoint().fetch("http://x/"),
+      try: () => worker.getEntrypoint(undefined, { props, limits }).fetch("http://x/"),
       catch: (e) =>
         new IsolateError({ reason: "runtime", message: e instanceof Error ? e.message : String(e) }),
     })
@@ -189,22 +249,24 @@ export const makeIsolateLive = (
       body: string,
       caps?: CapabilitySet,
       input?: unknown,
-      templateId?: GuestTemplateId
+      templateId?: GuestTemplateId,
+      options?: RunOptions
     ) {
-      return yield* exec(body, caps, input, templateId ?? GUEST_TEMPLATE_DEFAULT)
+      return yield* exec(body, caps, input, templateId ?? GUEST_TEMPLATE_DEFAULT, options ?? {})
     }),
 
     spawn: Effect.fn("Isolate.spawn")(function* (
       body: string,
       caps?: CapabilitySet,
       depth?: number,
-      templateId?: GuestTemplateId
+      templateId?: GuestTemplateId,
+      options?: RunOptions
     ) {
       const spawnCaps: CapabilitySet = {
         ...caps,
         spawn: { depth: depth ?? 2 },
       }
-      return yield* exec(body, spawnCaps, undefined, templateId ?? GUEST_TEMPLATE_DEFAULT)
+      return yield* exec(body, spawnCaps, undefined, templateId ?? GUEST_TEMPLATE_DEFAULT, options ?? {})
     }),
   })
 }
