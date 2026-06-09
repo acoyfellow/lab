@@ -5,16 +5,29 @@
  *
  *   agent code -> requests a run
  *              -> lab Loader picks ONE capability binding (mock "Stripe")
- *              -> wraps it in ScopedCapability(allowedMethods)
+ *              -> wraps it in ScopedCapability(allowedMethods) HOST-SIDE
  *              -> hands a code bundle + props + limits to WorkerLoader.get
  *              -> WorkerStub.getEntrypoint(undefined, { props, limits })
  *              -> guest runs, calls scoped methods, evidence emitted
  *              -> host wraps {result, evidence} in a signed receipt
  *
+ * SECURITY NOTE (post red-team hardening, 2026-06-09).
+ *
+ * The previous version of this demo also exposed `STRIPE_RAW` (the unwrapped
+ * binding) in env, and the guest body wrapped it inline. That made the
+ * allow-list opt-in: a guest could simply ignore the wrapper and dispatch
+ * directly against the raw binding. We no longer do that. The host's
+ * customBindings factory is the ONLY wrap site — `env.STRIPE` is always the
+ * ScopedCapability proxy. There is no `STRIPE_RAW` anywhere on the env
+ * surface. The guest body has no way to obtain the raw binding.
+ *
  * This runs in Node/Bun and uses a MockWorkerLoaderBinding that emulates the
- * Cloudflare contract (see worker/Loader.ts:WorkerLoaderBinding). Swap that
- * mock for the real `env.LOADER` to run inside workerd. The ScopedCapability
- * + Receipt code paths are the real ones.
+ * Cloudflare contract. Swap that mock for the real `env.LOADER` to run inside
+ * workerd. The ScopedCapability + Receipt code paths are the real ones.
+ *
+ * Limits / true isolate boundary are NOT verified in this demo — the mock
+ * runs the guest as an AsyncFunction in-process. See examples/capa-loader/README.md
+ * "What is NOT validated" + the documented `wrangler dev` TODO.
  */
 
 import { Effect } from "effect"
@@ -23,7 +36,9 @@ import {
   Isolate,
   type WorkerLoaderBinding,
   type RunLimits,
+  type RunProps,
 } from "../../worker/Loader"
+import { scopeCapability } from "../../worker/ScopedCapability"
 import { signReceipt, verifyReceipt } from "../../worker/Receipt"
 
 // ---------------------------------------------------------------------------
@@ -86,7 +101,8 @@ function makeMockStripe() {
 // 2. MockWorkerLoaderBinding — emulates the Cloudflare WorkerLoader contract.
 //
 //    Critically, it captures the props + limits passed to getEntrypoint and
-//    asserts they arrived, so the POC proves Gap 2 + Gap 3 wiring.
+//    asserts they arrived, and inspects env to prove there is no unwrapped
+//    capability binding exposed.
 // ---------------------------------------------------------------------------
 
 type CapturedCall = {
@@ -102,25 +118,25 @@ function makeMockLoader(): { binding: WorkerLoaderBinding; captured: CapturedCal
   const captured: CapturedCall[] = []
   let lastResult: unknown = null
 
-  const binding: WorkerLoaderBinding = {
-    get(id, cb) {
+  const binding = {
+    get(id: string | null, cb: () => Promise<any>) {
       const codePromise = cb()
-      const rec: CapturedCall = { id, modules: {} }
+      const rec: CapturedCall = { id: id ?? "<null>", modules: {} }
       captured.push(rec)
       // Eagerly resolve the bundle so we can inspect limits/env.
-      codePromise.then((code) => {
+      codePromise.then((code: any) => {
         rec.modules = code.modules as Record<string, string>
         rec.bundleLimits = code.limits
         rec.env = code.env
       })
 
       return {
-        getEntrypoint(_name, options) {
+        getEntrypoint(_name: string | undefined, options?: { props?: unknown; limits?: RunLimits }) {
           rec.entrypointProps = options?.props
           rec.entrypointLimits = options?.limits
 
           return {
-            async fetch(_req) {
+            async fetch(_req: Request | string) {
               // Wait for the code bundle to be resolved so env is populated.
               const code = await codePromise
               const env = (code.env ?? {}) as Record<string, unknown>
@@ -129,8 +145,8 @@ function makeMockLoader(): { binding: WorkerLoaderBinding; captured: CapturedCal
               // workerd here, but the guest module is a string of JS that
               // exports a default { fetch(req, env) }. Rewrite `export default`
               // to `return` and evaluate via AsyncFunction. The fetch() body
-              // is what really matters: it reads env.__PROPS and dispatches
-              // against the scoped capability.
+              // is what really matters: it dispatches against the scoped
+              // capability that the HOST already injected into env.
               const mainSrc = (code.modules["main.js"] as string).replace(
                 /export\s+default\s+/,
                 "return ",
@@ -147,84 +163,70 @@ function makeMockLoader(): { binding: WorkerLoaderBinding; captured: CapturedCal
             },
           }
         },
+        // Stub the other WorkerStub members so the type-cast below is honest.
+        getDurableObjectClass() {
+          throw new Error("mock loader: getDurableObjectClass not implemented")
+        },
       }
+    },
+    load() {
+      throw new Error("mock loader: load() not implemented")
     },
   }
 
-  return { binding, captured, lastResult: () => lastResult }
+  return { binding: binding as unknown as WorkerLoaderBinding, captured, lastResult: () => lastResult }
 }
 
 // ---------------------------------------------------------------------------
-// 3. customBindings: inject the SCOPED capability into env, so the guest body
-//    can call `env.STRIPE.charges.create(...)`. ScopedCapability lives here on
-//    the host so the allow-list can't be tampered with from inside the guest.
+// 3. customBindings: HOST-SIDE scope wrap. This is the only legitimate site
+//    where a capa-style binding may be exposed to the guest. We MUST NOT
+//    return the raw mockStripe here — `props.allowedMethods` is what gates
+//    the surface, and the wrap happens here so the guest can never see
+//    anything else.
 // ---------------------------------------------------------------------------
 
 const mockStripe = makeMockStripe()
 
-function customBindings(_caps: unknown, _input: unknown): Record<string, unknown> | undefined {
-  // We don't have access to props here (current Loader API). The honest fix
-  // is to thread props into customBindings too; for the POC we read the
-  // allow-list back from env.__PROPS *inside* the guest and wrap there. Both
-  // approaches use the same ScopedCapability — only the wrap site differs.
-  // To prove host-side scoping works just as well, we *also* expose the
-  // unscoped mock here and let the guest wrap. The demo's deny-path test
-  // wraps using props (see body below).
-  return { STRIPE_RAW: mockStripe }
+function customBindings(
+  _caps: unknown,
+  _input: unknown,
+  props: RunProps | undefined,
+): Record<string, unknown> | undefined {
+  const allowed = (props?.allowedMethods ?? []) as readonly string[]
+  return {
+    STRIPE: scopeCapability(mockStripe as any, allowed),
+  }
 }
 
 // ---------------------------------------------------------------------------
-// 4. The guest body. Reads env.__PROPS for its scope, wraps env.STRIPE_RAW,
-//    and exercises one allowed + one denied call.
+// 4. The guest body. Just calls `env.STRIPE.<method>(...)`. No inline scope
+//    helper — the host already wrapped it. Allow-list enforcement is
+//    structural, not "please play by the rules".
 // ---------------------------------------------------------------------------
 
 const guestBody = `
-  // props is provided by the guest template wrapper as env.__PROPS
-  const allowed = (props && props.allowedMethods) || [];
+  // env.STRIPE is the ScopedCapability proxy. There is no env.STRIPE_RAW.
+  // env.__PROPS is informational (mirrors what the host saw).
+  const allowed = (env.__PROPS && env.__PROPS.allowedMethods) || [];
 
-  // Inline scopeCapability (cannot import inside the dynamic worker body).
-  // This is the exact same logic as worker/ScopedCapability.ts; in production
-  // you'd wrap on the host side via customBindings, so this duplication goes
-  // away. Kept here purely to keep the POC single-file.
-  function scope(target, allow) {
-    const allowSet = new Set(allow);
-    function make(path) {
-      return new Proxy(function(){}, {
-        get(_t, prop) {
-          if (typeof prop !== 'string') return undefined;
-          return make(path ? path + '.' + prop : prop);
-        },
-        apply(_t, _this, args) {
-          if (!allowSet.has(path)) {
-            const e = new Error('scoped capability not granted: method "' + path + '" not in allow-list');
-            e.name = 'ScopedCapabilityDenied';
-            throw e;
-          }
-          const segs = path.split('.');
-          let ctx = target, fn = target;
-          for (const s of segs) { ctx = fn; fn = fn[s]; }
-          return fn.apply(ctx, args);
-        }
-      });
-    }
-    return make('');
-  }
-
-  const STRIPE = scope(env.STRIPE_RAW, allowed);
-
-  const okCall = await STRIPE.charges.create({ amount: 100, currency: 'usd' });
+  const okCall = await env.STRIPE.charges.create({ amount: 100, currency: 'usd' });
 
   let denyMessage = null;
   try {
-    await STRIPE.customers.delete({ id: 'cus_evil' });
+    await env.STRIPE.customers.delete({ id: 'cus_evil' });
   } catch (e) {
     denyMessage = e.message;
   }
+
+  // Belt-and-braces: confirm the guest cannot see a raw binding under any
+  // alternative name. If a future refactor leaks one, this will surface it.
+  const envKeys = Object.keys(env).sort();
 
   return {
     okCall,
     denyMessage,
     allowedMethods: allowed,
+    envKeys,
   };
 `
 
@@ -234,6 +236,7 @@ const guestBody = `
 
 async function main() {
   const SIGNING_KEY = process.env.RECEIPT_SIGNING_KEY ?? "dev-only-key"
+  const SIGNING_KEY_ID = process.env.RECEIPT_SIGNING_KEY_ID ?? "demo-hmac-v1"
   if (SIGNING_KEY === "dev-only-key") {
     console.log("(using default RECEIPT_SIGNING_KEY=dev-only-key; override in env for real use)\n")
   }
@@ -260,6 +263,7 @@ async function main() {
     okCall: CapaEnvelope<{ id: string; amount: number }>
     denyMessage: string | null
     allowedMethods: string[]
+    envKeys: string[]
   }
 
   // ---- assertions ----
@@ -269,8 +273,15 @@ async function main() {
   if (!result.denyMessage || !result.denyMessage.includes("customers.delete")) {
     throw new Error("[FAIL] denied call did not throw ScopedCapabilityDenied: " + result.denyMessage)
   }
+  // The headline guarantee: NO raw binding is reachable from the guest.
+  if (result.envKeys.includes("STRIPE_RAW")) {
+    throw new Error("[FAIL] raw capability leaked into env: " + JSON.stringify(result.envKeys))
+  }
+  if (!result.envKeys.includes("STRIPE")) {
+    throw new Error("[FAIL] scoped STRIPE binding missing from env: " + JSON.stringify(result.envKeys))
+  }
 
-  // ---- prove Gap 2 + Gap 3 wiring: props + limits arrived at getEntrypoint ----
+  // ---- prove props + limits arrived at getEntrypoint ----
   if (captured.length !== 1) {
     throw new Error(`[FAIL] expected 1 captured loader.get call, got ${captured.length}`)
   }
@@ -286,13 +297,17 @@ async function main() {
     throw new Error("[FAIL] limits did not reach the code bundle: " + JSON.stringify(c.bundleLimits))
   }
 
-  // ---- Gap 4: signed receipt ----
+  // ---- signed receipt (host-internal integrity check; see Receipt.ts header) ----
   const receipt = await signReceipt(
     {
       runId: c.id,
+      keyId: SIGNING_KEY_ID,
       scope: { allowedMethods: ["charges.create"] },
       payload: {
         result: result.okCall.result,
+        // evidence.startedAt is an ISO string, not a Date — already
+        // canonicalizable, so signing succeeds. Receipt rejects raw Dates
+        // on purpose.
         evidence: result.okCall.evidence,
         denied: { method: "customers.delete", message: result.denyMessage },
       },
@@ -312,12 +327,16 @@ async function main() {
   }
 
   // ---- pretty print ----
-  console.log("[1/3] allowed call: charges.create")
+  console.log("[1/4] allowed call: charges.create")
   console.log("  -> result.id =", result.okCall.result.id)
-  console.log("[2/3] denied call: customers.delete")
+  console.log("[2/4] denied call: customers.delete")
   console.log("  -> denied:", result.denyMessage)
-  console.log("[3/3] signed receipt")
-  console.log("  -> alg =", receipt.alg)
+  console.log("[3/4] env surface (no raw binding leaked)")
+  console.log("  -> env keys =", result.envKeys)
+  console.log("[4/4] signed receipt")
+  console.log("  -> alg   =", receipt.alg)
+  console.log("  -> v     =", receipt.v)
+  console.log("  -> keyId =", receipt.keyId)
   console.log("  -> runId =", receipt.runId)
   console.log("  -> scope.allowedMethods =", receipt.scope.allowedMethods)
   console.log("  -> verify(correct key) =", verifyOk)

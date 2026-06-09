@@ -16,16 +16,38 @@ export class IsolateError extends Data.TaggedError("IsolateError")<{
 
 // --- Custom binding factory for capabilities ---
 
-export type CustomBindingFactory = (caps: CapabilitySet | undefined, input: unknown | undefined) => Record<string, unknown> | undefined
+/**
+ * Build env-injected bindings for a dynamic worker run.
+ *
+ * IMPORTANT (post red-team hardening, 2026-06-09): if you are exposing a capa-
+ * style capability binding (Stripe, R2, …), you MUST return the ScopedCapability-
+ * wrapped binding here — never the raw binding. The factory receives `props` so
+ * it can read `props.allowedMethods` and call `scopeCapability(raw, allowedMethods)`
+ * before handing the wrapped object back. Putting the raw binding in env lets a
+ * guest skip the allow-list entirely. There is no longer a way to escape that
+ * via `env.STRIPE_RAW` or similar — the host MUST be the wrap site.
+ *
+ * `props` here is the same `RunOptions.props` object passed into
+ * `Isolate.run(..., { props })`. It is shared by reference with the guest's
+ * `env.__PROPS` so any mutation would be visible — treat it as read-only.
+ */
+export type CustomBindingFactory = (
+  caps: CapabilitySet | undefined,
+  input: unknown | undefined,
+  props: RunProps | undefined,
+) => Record<string, unknown> | undefined
 
 // --- Per-run resource limits (Worker Loader's only real enforcement primitive) ---
 
-export interface RunLimits {
-  /** Wall-clock CPU budget for the isolate, in ms. */
-  cpuMs?: number
-  /** Max number of subrequests the isolate may issue. */
-  subRequests?: number
-}
+// Re-export the real Cloudflare types instead of maintaining a parallel shim
+// (which previously drifted from @cloudflare/workers-types/experimental and
+// was flagged by the red-team review, item #10).
+//
+// `workerdResourceLimits` is `{ cpuMs?: number; subRequests?: number }` — same
+// shape as our old `RunLimits`. We keep the `RunLimits` alias for call-site
+// stability throughout lab; downstream callers can switch to `workerdResourceLimits`
+// at their leisure.
+export type RunLimits = workerdResourceLimits
 
 /** Sane defaults for capa-scoped runs. Override per-call as needed. */
 export const DEFAULT_RUN_LIMITS: Required<RunLimits> = {
@@ -41,28 +63,18 @@ export interface RunProps {
   [k: string]: unknown
 }
 
-// --- Raw binding type (what Cloudflare gives you) ---
-
-export interface WorkerLoaderBinding {
-  get(
-    id: string,
-    cb: () => Promise<{
-      compatibilityDate: string
-      mainModule: string
-      modules: Record<string, string>
-      env?: Record<string, unknown>
-      globalOutbound?: null | { fetch: (req: Request) => Promise<Response> }
-      limits?: RunLimits
-    }>
-  ): {
-    getEntrypoint(
-      name?: string,
-      options?: { props?: unknown; limits?: RunLimits },
-    ): {
-      fetch(req: Request | string): Promise<Response>
-    }
-  }
-}
+// --- Raw binding type (sourced from @cloudflare/workers-types/experimental) ---
+//
+// The previous local shim diverged from the real types (red-team item #10):
+//   - `name: string` vs the real `name: string | null`
+//   - missing `workerdResourceLimits` aliasing
+//   - missing optional `compatibilityFlags`, `tails`, etc.
+//
+// We re-export the real interface as `WorkerLoaderBinding` so existing imports
+// across the lab continue to work without each call site changing its import
+// shape. We deliberately use a `type` alias (not `interface extends`) so any
+// future addition in workers-types is picked up automatically.
+export type WorkerLoaderBinding = WorkerLoader
 
 // --- Isolate Service ---
 
@@ -193,8 +205,14 @@ const execIsolate = (loader: WorkerLoaderBinding, kvNamespace: KVNamespace | und
     const useOutbound = isolateUsesSelfOutbound(caps)
     const globalOutbound = useOutbound && selfFetcher ? selfFetcher : null
 
-    // Get custom env bindings (e.g., PETRI RPC stub, capa-style RPC bindings).
-    const baseCustomEnv = customBindings ? customBindings(caps, input) : undefined
+    // Custom env bindings — the host's last chance to wrap a raw capability
+    // binding (e.g. STRIPE) in ScopedCapability before the guest sees it. We
+    // pass `props` through so the factory can read `props.allowedMethods` and
+    // do the wrap server-side. This is the ONLY supported way to expose a
+    // capa-style capability to the guest now; raw bindings in env are a
+    // documented anti-pattern (see CustomBindingFactory jsdoc + RED-TEAM-FINDINGS.md).
+    const props = options.props
+    const baseCustomEnv = customBindings ? customBindings(caps, input, props) : undefined
 
     // Merge per-run props into env as __PROPS so the guest can read its scope
     // (e.g. env.__PROPS.allowedMethods) directly. The WorkerLoader props option
@@ -204,7 +222,6 @@ const execIsolate = (loader: WorkerLoaderBinding, kvNamespace: KVNamespace | und
     // the pragmatic equivalent and is what the existing template can read.
     // We *also* pass props to getEntrypoint so an upgrade to an RPC-style
     // guest entrypoint (future work) gets them for free.
-    const props = options.props
     const customEnv: Record<string, unknown> | undefined =
       props || baseCustomEnv
         ? { ...baseCustomEnv, __PROPS: props ?? {} }
