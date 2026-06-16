@@ -1,7 +1,13 @@
 # capa-loader POC
 
-End-to-end proof-of-concept showing capa-scoped Dynamic Worker execution
-with a hardened security boundary (red-team findings 2026-06-09 addressed):
+Proof-of-concept for capa-scoped Dynamic Worker execution. The original Bun
+mock and its red-team hardening are documented below. A real workerd run on
+2026-06-16 falsified two assumptions: JavaScript Proxy values do not cross the
+Worker Loader env boundary, and the configured `cpuMs` / `subRequests` limits
+were not enforced on the exercised path. See
+[`WORKERD-RESULT-2026-06-16.md`](./WORKERD-RESULT-2026-06-16.md).
+
+The current boundary pieces are:
 
 1. **Per-method scope — MANDATORY, host-side.** `worker/ScopedCapability.ts`
    wraps a capa-style RPC binding with an allow-list. The wrap site is the
@@ -64,11 +70,14 @@ Expected output (abridged):
 ## What's real vs stubbed
 
 Real:
-- `ScopedCapability` is the production wrapper. Same code path used end-to-end.
+- `ScopedCapability` is hardened and useful within one JavaScript realm, but a
+  Proxy-wrapped value is **not** a valid Worker Loader env binding.
+- The workerd proof uses a trusted generated-module membrane: the raw RPC
+  binding stays in `fetch(env)` scope while a separate user function receives
+  only exact allowlisted wrappers.
 - `Receipt` sign/verify is the production HMAC, with strict canonicalization.
 - `Loader.ts` types are the real Cloudflare `WorkerLoader` /
-  `workerdResourceLimits` (no shim) and `CustomBindingFactory` is the
-  host-side scope wrap site.
+  `workerdResourceLimits` types.
 
 Stubbed for the POC:
 - The demo runs **in Bun (`new Function`)**, not inside `workerd`. It uses a
@@ -90,17 +99,14 @@ Stubbed for the POC:
 This is a deliberately partial picture. The following claims are NOT proven
 by this POC, even with the red-team hardening applied:
 
-1. **True isolate boundary.** The demo runs the guest module as an
-   `AsyncFunction` in the host process. There is no real isolate; the only
-   thing keeping the guest "contained" is the structural ScopedCapability
-   wrap and the absence of any other capability in `env`. A real workerd
-   isolate adds memory + heap + import + outbound-fetch enforcement that
-   this POC does not exercise.
-2. **`cpuMs` and `subRequests` are not enforced.** They are *captured* —
-   we assert they were passed to `getEntrypoint` and into the code bundle —
-   but the mock loader never honors them. Whether the real workerd
-   `worker_loader` actually enforces these for a child entrypoint is
-   currently unverified for this code path.
+1. **Full production isolate boundary.** A real workerd proof now exists and
+   confirms direct egress denial plus the generated-module authority membrane.
+   It is a local preview result, not a deployed production SLO.
+2. **`cpuMs` and `subRequests` are not enforced on the observed path.** The
+   real workerd run passed both limits but an infinite loop wedged the worker
+   and eight self-fetches exceeded a configured limit of five. Treat these
+   knobs as ineffective until the Worker Loader/preview path is corrected and
+   regression-tested.
 3. **External-attestability of receipts.** The HMAC is symmetric: anyone
    with `RECEIPT_SIGNING_KEY` can sign or verify. The receipt detects
    tampering by code that does NOT hold the key (e.g. a guest worker,
@@ -108,7 +114,8 @@ by this POC, even with the red-team hardening applied:
    that the host (vs. some other key-holder) produced the receipt. The
    envelope's `v` + `keyId` fields are deliberately in place so we can add
    an asymmetric `alg` (Ed25519) without a breaking change.
-4. **capa-stripe (or any real capa capability) integration.** Mock only.
+4. **capa-stripe (or any real capa capability) integration.** The real workerd
+   proof used Lab's own RPC self binding; Capa remains mock-only.
 5. **No coverage of side channels** (timing on the scoped allow-list lookup,
    error-message differences between "denied" and "not a function",
    prototype pollution against the underlying capability, etc.).

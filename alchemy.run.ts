@@ -89,6 +89,9 @@ export const WORKER = await Worker(`${projectName}-worker`, {
     ...(process.env.LAB_CORS_ORIGIN
       ? { LAB_CORS_ORIGIN: process.env.LAB_CORS_ORIGIN }
       : {}),
+    ...(process.env.LAB_CAPA_PROOF_KEY
+      ? { LAB_CAPA_PROOF_KEY: alchemy.secret(process.env.LAB_CAPA_PROOF_KEY) }
+      : {}),
   },
   url: false,
   // Same port as SvelteKit dev proxy (`data.remote.ts`) and `@acoyfellow/lab` local dogfood (`LAB_URL`).

@@ -10,6 +10,7 @@ import type { CapabilitySet } from "./Capability"
 import { CAPABILITY_REGISTRY, type LabCapabilityId } from "./capabilities/registry"
 import { buildLabCatalog } from "./catalog"
 import { resolveGuestTemplateId, type GuestTemplateId } from "./guest/templates"
+import { signReceipt } from "./Receipt"
 import {
   handleCreateStory,
   handleGetStory,
@@ -57,6 +58,8 @@ interface Env {
    * to allow browser clients. Cookies are not used; auth is via Authorization header.
    */
   LAB_CORS_ORIGIN?: string
+  /** Enables the explicit local workerd capa-loader proof route when set. */
+  LAB_CAPA_PROOF_KEY?: string
 }
 
 type RunType = "sandbox" | "kv" | "chain" | "generate" | "spawn" | "external"
@@ -229,6 +232,16 @@ type ExternalReceiptPayload = {
 
 // LabWorker class extending WorkerEntrypoint for proper RPC binding support
 class LabWorker extends WorkerEntrypoint<Env> {
+  async capaProofAllowed(input: { value?: unknown } = {}): Promise<{ allowed: true; value?: unknown }> {
+    await this.env.KV.put("proof:capa:allowed", "1")
+    return { allowed: true, value: input.value }
+  }
+
+  async capaProofDenied(): Promise<{ denied: false }> {
+    await this.env.KV.put("proof:capa:denied", "1")
+    return { denied: false }
+  }
+
   async fetch(req: Request): Promise<Response> {
     const env = this.env
     const url = new URL(req.url)
@@ -264,6 +277,97 @@ class LabWorker extends WorkerEntrypoint<Env> {
 
     if (req.method === "GET" && url.pathname === "/health") {
       return withCors(Response.json({ ok: true }))
+    }
+
+    if (req.method === "POST" && url.pathname === "/proof/capa-loader") {
+      if (!env.LAB_CAPA_PROOF_KEY) return new Response("Not Found", { status: 404 })
+      const allowedMethods = ["capaProofAllowed"] as const
+      await Promise.all([
+        env.KV.delete("proof:capa:allowed"),
+        env.KV.delete("proof:capa:denied"),
+      ])
+      const source = `
+        const ALLOWED = ${JSON.stringify(allowedMethods)};
+
+        function buildTools(binding) {
+          const tools = Object.create(null);
+          for (const method of ALLOWED) {
+            Object.defineProperty(tools, method, {
+              enumerable: true,
+              value: (args = {}) => binding[method](args),
+            });
+          }
+          return Object.freeze(tools);
+        }
+
+        async function userProgram(tools, props) {
+          const visibility = {
+            lexicalEnv: typeof env,
+            globalEnv: typeof globalThis.env,
+            deniedTool: typeof tools.capaProofDenied,
+          };
+          const allowed = await tools.capaProofAllowed({ value: 42 });
+          let denied;
+          try {
+            await tools.capaProofDenied();
+            denied = { blocked: false };
+          } catch (error) {
+            denied = { blocked: true, error: String(error && error.message || error) };
+          }
+          return { allowed, denied, visibility, props };
+        }
+
+        export default {
+          async fetch(_request, env) {
+            try {
+              const props = env.__PROPS || {};
+              const tools = buildTools(env.PROOF);
+              const result = await userProgram(tools, props);
+              return Response.json({ ok: true, result });
+            } catch (error) {
+              return Response.json({ ok: false, error: String(error && error.message || error) }, { status: 500 });
+            }
+          }
+        };
+      `
+      const guest = env.LOADER.get(`capa-proof-${crypto.randomUUID()}`, async () => ({
+        compatibilityDate: "2025-06-01",
+        mainModule: "main.js",
+        modules: { "main.js": source },
+        env: {
+          PROOF: env.SELF,
+          __PROPS: { allowedMethods },
+        },
+        globalOutbound: null,
+        limits: { cpuMs: 30, subRequests: 5 },
+      }))
+      let result: unknown
+      let failure: unknown
+      try {
+        const response = await guest
+          .getEntrypoint(undefined, { props: { allowedMethods }, limits: { cpuMs: 30, subRequests: 5 } })
+          .fetch("http://proof/")
+        const body = await response.json() as { ok?: boolean; result?: unknown; error?: string }
+        if (!response.ok || body.ok !== true) throw new Error(body.error ?? `guest HTTP ${response.status}`)
+        result = body.result
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error)
+      }
+      const counters = {
+        allowed: await env.KV.get("proof:capa:allowed"),
+        denied: await env.KV.get("proof:capa:denied"),
+      }
+      if (failure) return Response.json({ ok: false, error: failure, counters }, { status: 500 })
+      const receipt = await signReceipt(
+        {
+          runId: crypto.randomUUID(),
+          scope: { allowedMethods },
+          payload: { result, counters },
+          keyId: "lab-capa-proof-v1",
+        },
+        env.LAB_CAPA_PROOF_KEY,
+      )
+      return Response.json({ ok: true, result, counters, receipt })
     }
 
     const kvReadService = {
