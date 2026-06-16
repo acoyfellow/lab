@@ -3,6 +3,7 @@ export { PetriDish } from "@acoyfellow/lab-petri/durable-object"
 export { PetriBinding } from "./petri-binding"
 
 import { WorkerEntrypoint } from "cloudflare:workers"
+import { DynamicWorkerExecutor } from "@cloudflare/codemode"
 import { Effect, Exit, Cause } from "effect"
 import { authGate } from "./auth"
 import { Isolate, IsolateError, makeIsolateLive, type WorkerLoaderBinding } from "./Loader"
@@ -368,6 +369,69 @@ class LabWorker extends WorkerEntrypoint<Env> {
         env.LAB_CAPA_PROOF_KEY,
       )
       return Response.json({ ok: true, result, counters, receipt })
+    }
+
+    if (req.method === "POST" && url.pathname === "/proof/official-codemode") {
+      if (!env.LAB_CAPA_PROOF_KEY) return new Response("Not Found", { status: 404 })
+      const allowedMethods = ["capaProofAllowed"] as const
+      await Promise.all([
+        env.KV.delete("proof:capa:allowed"),
+        env.KV.delete("proof:capa:denied"),
+      ])
+      const calls: Array<{ method: string; ok: boolean }> = []
+      const executor = new DynamicWorkerExecutor({
+        loader: {
+          ...env.LOADER,
+          load: (code) => env.LOADER.get(`official-codemode-${crypto.randomUUID()}`, async () => code),
+        },
+        timeout: 2_000,
+        globalOutbound: null,
+      })
+      const execution = await executor.execute(
+        `async () => {
+          const visibility = {
+            lexicalEnv: typeof env,
+            globalEnv: typeof globalThis.env,
+            thisType: typeof this,
+            thisEnv: typeof this?.env,
+          };
+          const allowed = await proof.capaProofAllowed({ value: 42 });
+          let denied;
+          try {
+            await proof.capaProofDenied();
+            denied = { blocked: false };
+          } catch (error) {
+            denied = { blocked: true, error: String(error && error.message || error) };
+          }
+          return { allowed, denied, visibility };
+        }`,
+        [{
+          name: "proof",
+          fns: {
+            capaProofAllowed: async (input: unknown) => {
+              calls.push({ method: "capaProofAllowed", ok: true })
+              return this.capaProofAllowed((input ?? {}) as { value?: unknown })
+            },
+          },
+        }],
+      )
+      const counters = {
+        allowed: await env.KV.get("proof:capa:allowed"),
+        denied: await env.KV.get("proof:capa:denied"),
+      }
+      if (execution.error) {
+        return Response.json({ ok: false, error: execution.error, logs: execution.logs, calls, counters }, { status: 500 })
+      }
+      const receipt = await signReceipt(
+        {
+          runId: crypto.randomUUID(),
+          scope: { allowedMethods },
+          payload: { result: execution.result, calls, counters },
+          keyId: "lab-official-codemode-proof-v1",
+        },
+        env.LAB_CAPA_PROOF_KEY,
+      )
+      return Response.json({ ok: true, result: execution.result, logs: execution.logs, calls, counters, receipt })
     }
 
     const kvReadService = {
